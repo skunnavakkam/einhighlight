@@ -1,0 +1,52 @@
+{
+  "name": "einops-highlighter",
+  "displayName": "Einops Highlighter",
+  "description": "Highlight einops pattern axes: same axes same color, unmatched in red.",
+  "version": "0.0.1",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:python"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Einops Highlighter",
+      "properties": {
+        "einopsHighlighter.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable/disable the einops highlighter."
+        },
+        "einopsHighlighter.languages": {
+          "type": "array",
+          "default": ["python"],
+          "description": "Languages where highlighting should run."
+        },
+        "einopsHighlighter.debounceMs": {
+          "type": "number",
+          "default": 200,
+          "description": "Debounce interval in milliseconds for document updates."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "bunx tsc -p tsconfig.json",
+    "watch": "bunx tsc -w -p tsconfig.json",
+    "package": "bunx vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^22.5.4",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.6.2",
+    "vsce": "^2.15.0"
+  }
+}
+
+
