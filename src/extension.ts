@@ -15,14 +15,14 @@ const RAINBOW_THEME_KEYS: string[] = [
   'editorBracketHighlight.foreground6',
 ];
 
-// Fallback hex colors roughly matching common rainbow bracket themes
+// Softer, high-contrast palette inspired by VS Code Default Dark+ token colors
 const FALLBACK_RAINBOW: string[] = [
-  '#ffd700', // gold
-  '#da70d6', // orchid
-  '#87cefa', // light sky blue
-  '#32cd32', // lime green
-  '#ffa07a', // light salmon
-  '#00ced1', // dark turquoise
+  '#9CDCFE', // soft blue
+  '#C586C0', // soft purple
+  '#4EC9B0', // teal
+  '#D7BA7D', // tan
+  '#B5CEA8', // sage
+  '#CE9178', // salmon
 ];
 
 const REMOVED_COLOR = '#ff4d4f';
@@ -43,17 +43,19 @@ function debounce<T extends (...args: any[]) => void>(fn: T, waitMs: number): T 
   } as T;
 }
 
-function findEinopsPatterns(text: string): { ranges: vscode.Range[]; leftRightPairs: Array<{ left: string; right: string; range: vscode.Range }>; } {
-  const leftRightPairs: Array<{ left: string; right: string; range: vscode.Range }> = [];
+type PatternMode = 'einops' | 'einsum';
+
+function findEinopsPatterns(text: string): { ranges: vscode.Range[]; leftRightPairs: Array<{ left: string; right: string; range: vscode.Range; mode: PatternMode }>; } {
+  const leftRightPairs: Array<{ left: string; right: string; range: vscode.Range; mode: PatternMode }> = [];
   const ranges: vscode.Range[] = [];
   // Heuristic regexes to find einops-like calls across languages
   // Matches patterns like: rearrange(x, 'b c h w -> b (c h) w')
   // Support qualified calls like einops.rearrange and triple quotes
   const patterns: RegExp[] = [
-    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[^)]*?'''([\s\S]*?)'''/g,
-    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[^)]*?"""([\s\S]*?)"""/g,
-    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[^)]*?'([\s\S]*?)'/g,
-    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[^)]*?"([\s\S]*?)"/g,
+    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[\s\S]*?'''([\s\S]*?)'''/g,
+    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[\s\S]*?"""([\s\S]*?)"""/g,
+    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[\s\S]*?'([\s\S]*?)'/g,
+    /(?:^|[^A-Za-z0-9_])(einops\s*\.)?(rearrange|reduce|repeat|pack|unpack)\s*\(\s*[\s\S]*?"([\s\S]*?)"/g,
   ];
 
   for (const regex of patterns) {
@@ -72,10 +74,36 @@ function findEinopsPatterns(text: string): { ranges: vscode.Range[]; leftRightPa
       if (arrowIdx !== -1) {
         const left = pattern.slice(0, arrowIdx).trim();
         const right = pattern.slice(arrowIdx + 2).trim();
-        leftRightPairs.push({ left, right, range });
+        leftRightPairs.push({ left, right, range, mode: 'einops' });
       } else if (op === 'pack' || op === 'unpack') {
         // pack/unpack use lists of axes, treat as single side
-        leftRightPairs.push({ left: pattern.trim(), right: '', range });
+        leftRightPairs.push({ left: pattern.trim(), right: '', range, mode: 'einops' });
+      }
+    }
+  }
+
+  // Also support einsum subscripts: torch/np/numpy/jnp/jax einsum("bhqk,bhvd->bhqd", ...)
+  const einsumPatterns: RegExp[] = [
+    /(?:^|[^A-Za-z0-9_])((torch|np|numpy|jnp|jax)\s*\.)?einsum\s*\(\s*[\s\S]*?'''([\s\S]*?)'''/g,
+    /(?:^|[^A-Za-z0-9_])((torch|np|numpy|jnp|jax)\s*\.)?einsum\s*\(\s*[\s\S]*?"""([\s\S]*?)"""/g,
+    /(?:^|[^A-Za-z0-9_])((torch|np|numpy|jnp|jax)\s*\.)?einsum\s*\(\s*[\s\S]*?'([\s\S]*?)'/g,
+    /(?:^|[^A-Za-z0-9_])((torch|np|numpy|jnp|jax)\s*\.)?einsum\s*\(\s*[\s\S]*?"([\s\S]*?)"/g,
+  ];
+  for (const regex of einsumPatterns) {
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      const pattern = match[match.length - 1];
+      const relStart = match[0].lastIndexOf(pattern);
+      const start = indexToPosition(text, match.index + relStart);
+      const end = indexToPosition(text, match.index + relStart + pattern.length);
+      const range = new vscode.Range(start, end);
+      ranges.push(range);
+
+      const arrowIdx = pattern.indexOf('->');
+      if (arrowIdx !== -1) {
+        const left = pattern.slice(0, arrowIdx).trim();
+        const right = pattern.slice(arrowIdx + 2).trim();
+        leftRightPairs.push({ left, right, range, mode: 'einsum' });
       }
     }
   }
@@ -97,7 +125,7 @@ function indexToPosition(text: string, index: number): vscode.Position {
   return new vscode.Position(line, col);
 }
 
-function tokenizeAxes(side: string): string[] {
+function tokenizeAxesEinops(side: string): string[] {
   // Split by spaces, parentheses, commas; keep tokens that look like axis names
   // Axis tokens are sequences of letters, numbers, and underscores starting with a letter
   const tokens = side
@@ -107,9 +135,21 @@ function tokenizeAxes(side: string): string[] {
   return tokens;
 }
 
-function computeAxisMap(left: string, right: string) {
-  const leftAxes = tokenizeAxes(left);
-  const rightAxes = tokenizeAxes(right);
+function tokenizeAxesEinsum(side: string): string[] {
+  // In einsum, each letter represents an axis; ignore commas, spaces, and '...'
+  const tokens: string[] = [];
+  for (let i = 0; i < side.length; i++) {
+    const ch = side[i];
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+      tokens.push(ch);
+    }
+  }
+  return tokens;
+}
+
+function computeAxisMap(left: string, right: string, mode: PatternMode) {
+  const leftAxes = mode === 'einsum' ? tokenizeAxesEinsum(left) : tokenizeAxesEinops(left);
+  const rightAxes = mode === 'einsum' ? tokenizeAxesEinsum(right) : tokenizeAxesEinops(right);
   const leftSet = new Set(leftAxes);
   const rightSet = new Set(rightAxes);
 
@@ -125,7 +165,7 @@ function computeAxisMap(left: string, right: string) {
   return { leftAxes, rightAxes, common, removed, added };
 }
 
-function* iterateTokenRanges(doc: vscode.TextDocument, fullRange: vscode.Range, text: string): IterableIterator<{ token: string; range: vscode.Range }>{
+function* iterateTokenRangesEinops(doc: vscode.TextDocument, fullRange: vscode.Range, text: string): IterableIterator<{ token: string; range: vscode.Range }>{
   const baseOffset = doc.offsetAt(fullRange.start);
   const regex = /[A-Za-z][A-Za-z0-9_]*/g;
   let m: RegExpExecArray | null;
@@ -137,6 +177,26 @@ function* iterateTokenRanges(doc: vscode.TextDocument, fullRange: vscode.Range, 
   }
 }
 
+function* iterateTokenRangesEinsum(doc: vscode.TextDocument, fullRange: vscode.Range, text: string): IterableIterator<{ token: string; range: vscode.Range }>{
+  const baseOffset = doc.offsetAt(fullRange.start);
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+      const start = doc.positionAt(baseOffset + i);
+      const end = doc.positionAt(baseOffset + i + 1);
+      yield { token: ch, range: new vscode.Range(start, end) };
+    }
+  }
+}
+
+function* iterateTokenRangesByMode(doc: vscode.TextDocument, fullRange: vscode.Range, text: string, mode: PatternMode) {
+  if (mode === 'einsum') {
+    yield* iterateTokenRangesEinsum(doc, fullRange, text);
+  } else {
+    yield* iterateTokenRangesEinops(doc, fullRange, text);
+  }
+}
+
 function djb2Hash(input: string): number {
   let hash = 5381;
   for (let i = 0; i < input.length; i++) {
@@ -145,14 +205,14 @@ function djb2Hash(input: string): number {
   return hash >>> 0;
 }
 
-function buildAxisColorIndex(doc: vscode.TextDocument, pairs: Array<{ left: string; right: string; range: vscode.Range }>, paletteSize: number): Map<string, number> {
+function buildAxisColorIndex(doc: vscode.TextDocument, pairs: Array<{ left: string; right: string; range: vscode.Range; mode: PatternMode }>, paletteSize: number): Map<string, number> {
   const axisToIndex = new Map<string, number>();
   let nextIndex = 0;
   for (const pair of pairs) {
-    const { left, right, range } = pair;
-    const { common } = computeAxisMap(left, right);
+    const { left, right, range, mode } = pair;
+    const { common } = computeAxisMap(left, right, mode);
     const fullText = doc.getText(range);
-    for (const { token } of iterateTokenRanges(doc, range, fullText)) {
+    for (const { token } of iterateTokenRangesByMode(doc, range, fullText, mode)) {
       if (common.has(token) && !axisToIndex.has(token)) {
         // Assign in encounter order using rainbow sequence
         axisToIndex.set(token, nextIndex % paletteSize);
@@ -162,8 +222,12 @@ function buildAxisColorIndex(doc: vscode.TextDocument, pairs: Array<{ left: stri
   }
   // Fallback stable hashing for any remaining axes if needed
   for (const pair of pairs) {
-    const { left, right } = pair;
-    const tokens = new Set([...tokenizeAxes(left), ...tokenizeAxes(right)]);
+    const { left, right, mode } = pair;
+    const tokens = new Set([...
+      (mode === 'einsum' ? tokenizeAxesEinsum(left) : tokenizeAxesEinops(left)),
+      ...
+      (mode === 'einsum' ? tokenizeAxesEinsum(right) : tokenizeAxesEinops(right))
+    ]);
     for (const t of tokens) {
       if (!axisToIndex.has(t)) {
         axisToIndex.set(t, djb2Hash(t) % paletteSize);
@@ -175,7 +239,7 @@ function buildAxisColorIndex(doc: vscode.TextDocument, pairs: Array<{ left: stri
 
 function collectDecorationRanges(
   doc: vscode.TextDocument,
-  pairs: Array<{ left: string; right: string; range: vscode.Range }>,
+  pairs: Array<{ left: string; right: string; range: vscode.Range; mode: PatternMode }>,
   axisToIndex: Map<string, number>,
   paletteSize: number,
 ): { colorRanges: vscode.Range[][]; redRanges: vscode.Range[] } {
@@ -183,10 +247,10 @@ function collectDecorationRanges(
   const redRanges: vscode.Range[] = [];
 
   for (const pair of pairs) {
-    const { left, right, range } = pair;
-    const { common, removed, added } = computeAxisMap(left, right);
+    const { left, right, range, mode } = pair;
+    const { common, removed, added } = computeAxisMap(left, right, mode);
     const fullText = doc.getText(range);
-    for (const { token, range: r } of iterateTokenRanges(doc, range, fullText)) {
+    for (const { token, range: r } of iterateTokenRangesByMode(doc, range, fullText, mode)) {
       if (common.has(token)) {
         const idx = axisToIndex.get(token) ?? 0;
         colorRanges[idx].push(r);
@@ -214,8 +278,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   const rainbowDecorations = RAINBOW_THEME_KEYS.map((key, i) =>
     vscode.window.createTextEditorDecorationType({
+      // Use a gentle foreground color without underline for readability
       color: FALLBACK_RAINBOW[i % FALLBACK_RAINBOW.length],
-      textDecoration: `underline solid ${FALLBACK_RAINBOW[i % FALLBACK_RAINBOW.length]}`,
       rangeBehavior: vscode.DecorationRangeBehavior.ClosedClosed,
     })
   );
